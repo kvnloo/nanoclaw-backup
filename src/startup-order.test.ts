@@ -7,10 +7,15 @@ const state = vi.hoisted(() => ({
   routeInbound: vi.fn(),
   startChannels: vi.fn(),
   ready: vi.fn(),
+  clearStrikeAfterStableRun: vi.fn(),
 }));
 vi.mock('./backfill-container-configs.js', () => ({ backfillContainerConfigs: vi.fn() }));
 vi.mock('./config.js', () => ({ CENTRAL_DB_PATH: ':memory:' }));
-vi.mock('./circuit-breaker.js', () => ({ enforceStartupBackoff: vi.fn(), resetCircuitBreaker: vi.fn() }));
+vi.mock('./circuit-breaker.js', () => ({
+  clearStrikeAfterStableRun: state.clearStrikeAfterStableRun,
+  enforceStartupBackoff: vi.fn(),
+  resetCircuitBreaker: vi.fn(),
+}));
 vi.mock('./upgrade-state.js', () => ({ enforceUpgradeTripwire: vi.fn() }));
 vi.mock('./db/connection.js', () => ({ initDb: async () => ({ dialect: 'sqlite' }), closeDb: vi.fn() }));
 vi.mock('./db/migrations/index.js', () => ({ runMigrations: vi.fn() }));
@@ -90,4 +95,9 @@ it('finishes adoption before a channel can route its first inbound message', asy
   state.releaseAdoption!();
   await vi.waitFor(() => expect(state.ready).toHaveBeenCalled());
   expect(state.routeInbound).toHaveBeenCalledOnce();
+  // The crash strike is cleared only by a stable run that starts once startup has finished.
+  await vi.waitFor(() => expect(state.clearStrikeAfterStableRun).toHaveBeenCalledOnce());
+  expect(state.clearStrikeAfterStableRun.mock.invocationCallOrder[0]).toBeGreaterThan(
+    state.ready.mock.invocationCallOrder[0],
+  );
 });

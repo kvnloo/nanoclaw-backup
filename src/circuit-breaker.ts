@@ -9,6 +9,10 @@ const RESET_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 // Index = number of consecutive crashes (0 = clean start, attempt 1).
 // 6+ crashes capped at 15min.
 const BACKOFF_SCHEDULE_S = [0, 0, 10, 30, 120, 300, 900];
+// A started host that stays up this long is not part of a crash loop.
+const STABLE_RUN_MS = 60 * 1000;
+
+let stableRunTimer: NodeJS.Timeout | undefined;
 
 interface CircuitBreakerState {
   attempt: number;
@@ -36,13 +40,36 @@ function getDelay(attempt: number): number {
   return BACKOFF_SCHEDULE_S[idx];
 }
 
-export function resetCircuitBreaker(): void {
+function clear(): boolean {
   try {
     fs.unlinkSync(CB_PATH);
-    log.info('Circuit breaker reset on clean shutdown');
+    return true;
   } catch {
     // Missing/stale breaker state is already the reset state.
+    return false;
   }
+}
+
+export function resetCircuitBreaker(): void {
+  clearTimeout(stableRunTimer);
+  stableRunTimer = undefined;
+  if (clear()) log.info('Circuit breaker reset on clean shutdown');
+}
+
+/**
+ * Call once startup has finished. If the host is still up after
+ * STABLE_RUN_MS, this boot's strike is cleared, so a later non-graceful exit
+ * (SIGKILL, OOM kill, power loss) does not resume an old crash count. A crash
+ * before then still counts as a strike.
+ */
+export function clearStrikeAfterStableRun(): void {
+  clearTimeout(stableRunTimer);
+  stableRunTimer = setTimeout(() => {
+    stableRunTimer = undefined;
+    if (clear()) log.info('Circuit breaker reset after a stable run', { stableSec: STABLE_RUN_MS / 1000 });
+  }, STABLE_RUN_MS);
+  // Never hold the process open just to clear the strike.
+  stableRunTimer.unref();
 }
 
 export async function enforceStartupBackoff(): Promise<void> {

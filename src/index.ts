@@ -6,7 +6,7 @@
  */
 import { backfillContainerConfigs } from './backfill-container-configs.js';
 import { CENTRAL_DB_PATH } from './config.js';
-import { enforceStartupBackoff, resetCircuitBreaker } from './circuit-breaker.js';
+import { clearStrikeAfterStableRun, enforceStartupBackoff, resetCircuitBreaker } from './circuit-breaker.js';
 import {
   abortGatewaySessionObservers,
   adoptRunningSessions,
@@ -189,6 +189,7 @@ async function main(): Promise<void> {
   await startCliServer();
 
   log.info('NanoClaw running');
+  clearStrikeAfterStableRun();
 
   // In the background, one group at a time: after an update the agent image is
   // new but groups with extra packages still run images built on the old one.

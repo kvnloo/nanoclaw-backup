@@ -30,7 +30,7 @@ vi.mock('./log.js', () => ({
   },
 }));
 
-import { enforceStartupBackoff, resetCircuitBreaker } from './circuit-breaker.js';
+import { clearStrikeAfterStableRun, enforceStartupBackoff, resetCircuitBreaker } from './circuit-breaker.js';
 
 function readState(): { attempt: number; timestamp: string } {
   return JSON.parse(fs.readFileSync(CB_PATH, 'utf-8'));
@@ -46,6 +46,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Cancels any pending stable-run timer so it cannot leak into the next test.
+  resetCircuitBreaker();
   vi.useRealTimers();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
 });
@@ -187,5 +189,75 @@ describe('enforceStartupBackoff — fresh install (DATA_DIR missing)', () => {
     expect(fs.existsSync(TEST_DIR)).toBe(true);
     expect(fs.existsSync(CB_PATH)).toBe(true);
     expect(readState().attempt).toBe(1);
+  });
+});
+
+describe('clearStrikeAfterStableRun', () => {
+  const STABLE_RUN_MS = 60 * 1000;
+
+  async function bootAfter(priorAttempt: number): Promise<void> {
+    seedState(priorAttempt);
+    const promise = enforceStartupBackoff();
+    await vi.runAllTimersAsync();
+    await promise;
+  }
+
+  it('clears the strike once a started host has stayed up for the stable window', async () => {
+    vi.useFakeTimers();
+    await bootAfter(6);
+    expect(readState().attempt).toBe(7);
+
+    clearStrikeAfterStableRun();
+    vi.advanceTimersByTime(STABLE_RUN_MS - 1);
+    expect(fs.existsSync(CB_PATH)).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(fs.existsSync(CB_PATH)).toBe(false);
+  });
+
+  it('lets the boot after a stable run and a non-graceful exit start clean, with no delay', async () => {
+    vi.useFakeTimers();
+    await bootAfter(7);
+    clearStrikeAfterStableRun();
+    vi.advanceTimersByTime(STABLE_RUN_MS);
+
+    // SIGKILL / OOM kill: shutdown() never runs, so resetCircuitBreaker is not called.
+    vi.clearAllTimers();
+    const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
+    await enforceStartupBackoff();
+    expect(readState().attempt).toBe(1);
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the strike when the host dies before the stable window ends', async () => {
+    vi.useFakeTimers();
+    await bootAfter(2);
+    clearStrikeAfterStableRun();
+    vi.advanceTimersByTime(STABLE_RUN_MS - 1);
+
+    // Crash: the process and its pending timer are gone.
+    vi.clearAllTimers();
+    await bootAfter(readState().attempt);
+    expect(readState().attempt).toBe(4);
+  });
+
+  it('does not keep the process alive while it waits', () => {
+    const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
+    clearStrikeAfterStableRun();
+    const timer = setTimeoutSpy.mock.results[0].value as NodeJS.Timeout;
+    expect(timer.hasRef()).toBe(false);
+  });
+
+  it('is cancelled by a graceful shutdown, so it cannot clear a later strike', () => {
+    vi.useFakeTimers();
+    clearStrikeAfterStableRun();
+    resetCircuitBreaker();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('arms one timer when called twice', () => {
+    vi.useFakeTimers();
+    clearStrikeAfterStableRun();
+    clearStrikeAfterStableRun();
+    expect(vi.getTimerCount()).toBe(1);
   });
 });
