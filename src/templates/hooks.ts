@@ -5,7 +5,14 @@
 import fs from 'fs';
 import path from 'path';
 
-import { HOOKS_FILE, hooksSchemaFor, parsePluginHooks, type PluginHooks } from '../plugin-hooks-config.js';
+import {
+  HOOK_EVENTS,
+  HOOKS_FILE,
+  hooksSchemaFor,
+  parsePluginHooks,
+  quoteText,
+  type PluginHooks,
+} from '../plugin-hooks-config.js';
 import { schemaUrl, type PluginSpec } from './manifest.js';
 
 export function readPluginHooks(pluginDir: string, spec: PluginSpec): PluginHooks {
@@ -28,4 +35,16 @@ export function readPluginHooks(pluginDir: string, spec: PluginSpec): PluginHook
     }
   }
   return { handlers, report };
+}
+
+/** One line per hook, for whoever installs or updates the plugin: when it runs, and what. */
+export function describeHooks(handlers: PluginHooks['handlers']): string[] {
+  return HOOK_EVENTS.flatMap((event) =>
+    (handlers[event] ?? []).map(({ command, args }) => `${event}: ${[command, ...args].map(quote).join(' ')}`),
+  );
+}
+
+/** Show where a word ends. */
+function quote(word: string): string {
+  return /^[\w./:=@%+,-]+$/.test(word) ? word : quoteText(word);
 }

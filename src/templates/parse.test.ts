@@ -235,18 +235,24 @@ describe('parseTemplate', () => {
         JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.1.0/hooks.schema.json', hooks }),
       );
 
-    it('says when a plugin ships hooks, which do not run yet, and what is wrong with them', () => {
+    it('lists the hooks of a plugin, and reports only what is wrong with them', () => {
       writeManifest11();
       writeSkill('good');
-      writeHooks({ Stop: [{ command: './hooks/check' }, { command: 'npm test' }] });
+      writeHooks({
+        Stop: [{ command: './hooks/check' }, { command: 'npm test' }],
+        PreToolUse: [{ command: 'node', args: ['hooks/guard.mjs', 'a b', '\n\u001b[2J\u202e'] }],
+      });
 
       const tpl = parseTemplate(dir);
 
       expect(tpl.skills).toHaveLength(1);
+      expect(tpl.hooks).toEqual([
+        'PreToolUse: node hooks/guard.mjs "a b" "\\n\\u001b[2J\\u202e"',
+        'Stop: ./hooks/check',
+      ]);
       expect(tpl.report).toEqual([
         'hooks.json: Stop hook 2 skipped: command must be a single token (no shell strings)',
         'hooks.json: Stop hook ./hooks/check is not in the plugin',
-        'hooks.json: NanoClaw does not run plugin hooks yet; ignored',
       ]);
     });
 

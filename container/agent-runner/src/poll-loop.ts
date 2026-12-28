@@ -26,6 +26,7 @@ import {
   FAILURE_NOTICE_FIELD,
   GENERIC_FAILURE_NOTICE,
   isClearCommand,
+  isFailureNotice,
   isRunnerCommand,
   isSessionEcho,
   stripInternalTags,
@@ -33,6 +34,7 @@ import {
 } from './formatter.js';
 import { stripHarnessTagArtifacts } from './harness-tag-strip.js';
 import { requestUpkeep } from './memory/upkeep.js';
+import { MAX_CONTINUATIONS, type PluginHooks } from './plugin-hooks/index.js';
 import { isUploadTraceCommand, uploadTrace } from './upload-trace.js';
 import type { AgentProvider, AgentQuery, ProviderEvent, ProviderExchange } from './providers/types.js';
 import type { ProviderRuntimeContract } from './provider-contracts/registry.js';
@@ -65,6 +67,8 @@ export interface PollLoopConfig {
   systemContext?: {
     instructions?: string;
   };
+  /** The hooks of the group's plugins; absent when there are none to run. */
+  pluginHooks?: PluginHooks;
   /**
    * Optional stop signal. In production the loop runs until the container
    * dies; tests pass a signal so an abandoned loop actually exits instead of
@@ -246,6 +250,12 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       log(`All ${skipped.length} waking message(s) gated by script, skipping query`);
       continue;
     }
+    if (config.pluginHooks) {
+      const startsNew = continuation !== undefined && config.provider.startsNewSession?.(continuation);
+      await config.pluginHooks.openSession(startsNew ? undefined : continuation);
+      keep = await checkWithPluginHooks(config.pluginHooks, keep, nativeSlashCommands, config.providerName);
+      if (!keep.some((m) => m.trigger === 1)) continue;
+    }
     markProcessing(keep.filter((m) => m.trigger !== 1).map((m) => m.id));
     // Routed from the messages the turn answers: a command or a task its
     // script skipped never sets the thread.
@@ -257,8 +267,10 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
     log(`Processing ${keep.length} message(s), kinds: ${[...new Set(keep.map((m) => m.kind))].join(',')}`);
 
+    const keptIds = keep.map((m) => m.id);
+    const isSlashCommand = nativeSlashCommands && isRunnerCommand(keep[0]!, config.providerName);
     const query = config.provider.query({
-      prompt,
+      prompt: config.pluginHooks?.withContext(prompt, keptIds, isSlashCommand) ?? prompt,
       continuation,
       cwd: config.cwd,
       systemContext: config.systemContext,
@@ -293,6 +305,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         midTurnCompleteDelivery,
         config.signal,
         () => requestUpkeep(config.cwd, config.providerContract?.memoryBudgetChars),
+        config.pluginHooks,
       );
       if (result.continuation && result.continuation !== continuation) {
         continuation = result.continuation;
@@ -374,6 +387,41 @@ function formatMessagesWithCommands(
   return parts.join('\n\n');
 }
 
+/**
+ * Run the plugins' UserPromptSubmit hooks on each message and return the ones
+ * that may reach the model. A blocked message is done: only its own sender
+ * hears why. Context rows reach the model too, so a hook sees them as well, but
+ * only beside a message that wakes the turn (without one they stay pending), and
+ * a blocked one is dropped quietly, because nobody asked the agent anything.
+ */
+async function checkWithPluginHooks(
+  hooks: PluginHooks,
+  messages: MessageInRow[],
+  nativeSlashCommands: boolean,
+  providerName: string,
+): Promise<MessageInRow[]> {
+  const blocked = new Set<MessageInRow>();
+  const check = (rows: MessageInRow[]) =>
+    Promise.all(
+      rows.map(async (row) => {
+        const text = formatMessagesWithCommands([row], nativeSlashCommands, providerName);
+        const reason = await hooks.checkMessage(row.id, text);
+        if (reason === undefined) return;
+        blocked.add(row);
+        const route = extractRouting([row]);
+        if (row.trigger !== 1) return;
+        if (route.taskRun) await autoAppendTaskLog(`Blocked by a plugin: ${reason}`);
+        else if (sendsFailureNotice(route)) await deliverErrorResult(route, reason);
+      }),
+    );
+
+  const waking = messages.filter((m) => m.trigger === 1);
+  await check(waking);
+  if (waking.some((m) => !blocked.has(m))) await check(messages.filter((m) => m.trigger !== 1));
+  if (blocked.size > 0) markCompleted([...blocked].map((m) => m.id));
+  return messages.filter((m) => !blocked.has(m));
+}
+
 interface QueryResult {
   continuation?: string;
 }
@@ -398,6 +446,7 @@ export async function processQuery(
   midTurnCompleteDelivery = false,
   signal?: AbortSignal,
   onTurnDone?: () => void,
+  pluginHooks?: PluginHooks,
 ): Promise<QueryResult> {
   // adoptTurn mutates routing in place; keep the caller's batch route intact.
   routing = { ...routing };
@@ -453,10 +502,16 @@ export async function processQuery(
   // archivePrompts; a result that answers folded pushes advances past them
   // too. An empty initial prompt (a pre-warmed query) starts idle.
   let answering = initialPrompt !== '';
+  // How many times in a row Stop hooks have sent the agent back to work, this
+  // turn included. A retry keeps the count; a message from outside starts over.
+  let continuations = 0;
+  // Tells a Stop hook that a newer turn began while it ran.
+  let turnsStarted = 0;
   type QueuedTurn = {
     routing: RoutingContext;
     unwrappedNudged: boolean;
     taskBlockNudged: boolean;
+    continuations?: number;
     nudgedWindow?: SeqWindow;
   };
   const queuedTurns: QueuedTurn[] = [];
@@ -476,16 +531,51 @@ export async function processQuery(
     unwrappedNudged = next.unwrappedNudged;
     taskBlockNudged = next.taskBlockNudged;
     nudgedWindow = next.nudgedWindow;
+    continuations = next.continuations ?? 0;
     turnMessageIds = messageIds;
     publishReplyRoute(routing);
     answering = true;
+    turnsStarted += 1;
   };
   // A retry is another provider input, behind any follow-ups already pushed.
   // Preserve its original route, prompt and retry guards until it is answered.
   const pushRetry = (prompt: string, retryOf?: SeqWindow): void => {
     query.push(prompt);
-    queuedTurns.push({ routing: { ...routing }, unwrappedNudged, taskBlockNudged, nudgedWindow: retryOf });
+    queuedTurns.push({
+      routing: { ...routing },
+      unwrappedNudged,
+      taskBlockNudged,
+      nudgedWindow: retryOf,
+      continuations,
+    });
     archivePrompts.push(archivePrompts[0] ?? initialPrompt);
+  };
+  /**
+   * The agent has answered and is idle: run the plugins' Stop hooks, and start
+   * one more turn if they ask for it. Runs beside the event loop, so the query
+   * stays as open to messages as without hooks; whatever starts first wins.
+   */
+  const runStopHooks = async (hooks: PluginHooks, turnPrompt: string, sent: SeqWindow): Promise<void> => {
+    const turn = turnsStarted;
+    const reasons = await hooks.stop(continuations > 0);
+    if (reasons.length === 0) return;
+    const refused =
+      turnsStarted !== turn || done || query.closed
+        ? 'something newer came first'
+        : continuations >= MAX_CONTINUATIONS
+          ? `the agent already continued ${MAX_CONTINUATIONS} times`
+          : undefined;
+    log(`Stop hook asked the agent to continue${refused ? `; not done: ${refused}` : ''}`);
+    if (refused) return;
+    query.push(buildContinuePrompt(reasons));
+    archivePrompts.push(turnPrompt);
+    adoptTurn({
+      routing: { ...routing },
+      unwrappedNudged: false,
+      taskBlockNudged: false,
+      continuations: continuations + 1,
+      nudgedWindow: sent, // the same request: a repeated reply is not sent again
+    });
   };
 
   // Concurrent polling: push follow-ups into the active query as they arrive.
@@ -498,15 +588,27 @@ export async function processQuery(
   // claim age (see src/host-sweep.ts); if something is truly stuck, the host
   // will kill the container and messages get reset to pending.
   let pollInFlight = false;
+  let polling: Promise<void> = Promise.resolve();
+  // The poll claimed messages it has not sent yet.
+  let claimedUnsent = false;
   let endedForCommand = false;
   let mailboxFailureStreak = 0;
   const pollHandle = setInterval(() => {
     if (done || pollInFlight || endedForCommand) return;
     pollInFlight = true;
 
-    void (async () => {
+    polling = (async () => {
       try {
         const pending = getPendingMessages();
+
+        // Before a command ends the turn in flight, below: a blocked one must not.
+        if (pluginHooks) {
+          const commands = pending.filter(
+            (m) => isRunnerCommand(m, providerName) && !isClearCommand(m) && !isUploadTraceCommand(m),
+          );
+          const allowed = await checkWithPluginHooks(pluginHooks, commands, true, providerName);
+          if (done || allowed.length < commands.length) return; // the next poll sees what is left
+        }
 
         // Slash commands need a fresh query: /clear resets the SDK's
         // resume id (fixed at sdkQuery() time); admin/passthrough commands
@@ -550,6 +652,7 @@ export async function processQuery(
         if (query.closed) return;
 
         // Context rows are claimed at the push, as in the initial batch.
+        claimedUnsent = true;
         markProcessing(newMessages.filter((m) => m.trigger === 1).map((m) => m.id));
 
         // Run pre-task scripts on follow-ups too — without this, a task that
@@ -571,16 +674,21 @@ export async function processQuery(
 
         // Every waking row was skipped: context left beside them stays pending.
         if (!keep.some((m) => m.trigger === 1)) return;
+        if (pluginHooks) {
+          keep = await checkWithPluginHooks(pluginHooks, keep, false, providerName);
+          if (query.closed || !keep.some((m) => m.trigger === 1)) return;
+        }
         // Re-check done — the outer query may have finished while the script
         // was awaited. Pushing into a closed stream is wasted work; the
-        // claimed messages get released by the host's processing-claim sweep.
+        // claimed messages are released when this query is cleaned up.
         if (done) return;
 
         markProcessing(keep.filter((m) => m.trigger !== 1).map((m) => m.id));
         const keptIds = keep.map((m) => m.id);
         const prompt = formatMessages(keep);
         log(`Pushing ${keep.length} follow-up message(s) into active query`);
-        query.push(prompt);
+        query.push(pluginHooks?.withContext(prompt, keptIds) ?? prompt);
+        claimedUnsent = false;
         archivePrompts.push(prompt);
         const next: QueuedTurn = {
           routing: extractRouting(keep),
@@ -680,6 +788,7 @@ export async function processQuery(
         const needsAnswerNudge = (): boolean =>
           answering &&
           !query.closed &&
+          continuations === 0 &&
           !routing.taskRun &&
           !routing.failureNoticeWake &&
           !unwrappedNudged &&
@@ -694,6 +803,8 @@ export async function processQuery(
             .join(', ');
           pushRetry(buildNoAnswerNudge(names), { after: turnStartSeq, upto: maxOutboundSeq() });
         };
+        const turnPrompt = archivePrompts[0] ?? initialPrompt;
+        const sentAfter = nudgedWindow?.after ?? turnStartSeq;
         if (resultText || failed) {
           const { hasUnwrapped, taskBlocks, undelivered } = await dispatchResultText(resultText, routing, {
             midTurnSent,
@@ -774,7 +885,7 @@ export async function processQuery(
                     `All output must be wrapped: use <message to="name"> for content to send, or <internal> for scratchpad. ` +
                     `Your destinations: ${names}. ` +
                     `Please re-send your response with the correct wrapping.</system>`,
-              { after: turnStartSeq, upto: maxOutboundSeq() },
+              { after: sentAfter, upto: maxOutboundSeq() },
             );
           }
           if (willRetryTaskBlocks) {
@@ -810,7 +921,13 @@ export async function processQuery(
         noticedFailure = [];
         const next = queuedTurns.shift();
         if (next) adoptTurn(next);
-        else answering = false;
+        else {
+          if (pluginHooks && answering && !failed) {
+            const sent = { after: sentAfter, upto: turnStartSeq };
+            runStopHooks(pluginHooks, turnPrompt, sent).catch((err) => log(`Stop hooks failed: ${String(err)}`));
+          }
+          answering = false;
+        }
         onTurnDone?.();
       }
     }
@@ -856,9 +973,21 @@ export async function processQuery(
     // The stream ended without a result for the turn in flight: ack it. Only a
     // dead container leaves it 'processing' for the host to retry.
     if (turnMessageIds.length > 0) markCompleted(turnMessageIds);
+    // A script or a hook can outlast the query. Let it finish, then hand back
+    // what the poll claimed for it: the next query answers those messages.
+    await polling;
+    if (claimedUnsent) clearStaleProcessingAcks();
   }
 
   return { continuation: queryContinuation };
+}
+
+function buildContinuePrompt(reasons: string[]): string {
+  return (
+    `<system>Your reply was sent. A plugin asks you to keep working before you finish:\n` +
+    `${reasons.map((reason) => `- ${reason.replace(/</g, '&lt;')}`).join('\n')}\n` +
+    `Send a message only if you have something new to say; otherwise finish with <internal>.</system>`
+  );
 }
 
 function notifyExchangeComplete(
@@ -1156,6 +1285,11 @@ function maxOutboundSeq(): number {
 /** Outbound seq window (after, upto]. */
 type SeqWindow = { after: number; upto: number };
 
+/** What the agent sent. The runner's own notices, also about another message, are no part of its answer. */
+function getAgentMessages(): MessageOutRow[] {
+  return getUndeliveredMessages().filter((message) => !isFailureNotice(message));
+}
+
 /**
  * Chat rows written to outbound.db in the seq window (afterSeq, uptoSeq]:
  * door, tool and error sends alike. Every caller fails toward a nudge or a
@@ -1164,7 +1298,7 @@ type SeqWindow = { after: number; upto: number };
 function chatRowsInWindow(afterSeq: number, uptoSeq = Infinity): MessageOutRow[] {
   try {
     // ponytail: reuse the existing semantic read; add a cursor operation only if history scans show up in profiles.
-    return getUndeliveredMessages().filter(
+    return getAgentMessages().filter(
       (message) => (message.seq ?? 0) > afterSeq && (message.seq ?? 0) <= uptoSeq && message.kind === 'chat',
     );
   } catch (err) {
@@ -1181,7 +1315,7 @@ function chatRowsInWindow(afterSeq: number, uptoSeq = Infinity): MessageOutRow[]
  */
 function repliedInWindow(afterSeq: number, routing: RoutingContext): boolean {
   try {
-    return getUndeliveredMessages().some(
+    return getAgentMessages().some(
       (message) =>
         (message.seq ?? 0) > afterSeq &&
         (message.kind === 'chat' || message.kind === 'chat-sdk') &&
